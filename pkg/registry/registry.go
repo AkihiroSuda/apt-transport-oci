@@ -42,8 +42,7 @@ type Client struct {
 	err     error
 }
 
-// NewClient reads the docker config, so call it before dropping privileges, as
-// apt reads auth.conf.
+// NewClient reads the docker config, as apt reads auth.conf.
 func NewClient() *Client {
 	c := &Client{cache: auth.NewCache()}
 	configPath, err := dockerConfigPath()
