@@ -8,7 +8,6 @@ import (
 
 	"github.com/AkihiroSuda/apt-transport-oci/pkg/apt"
 	"github.com/opencontainers/go-digest"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	orasregistry "oras.land/oras-go/v2/registry"
 )
 
@@ -60,24 +59,20 @@ func parseURIFields(msg *apt.Message) (ociRef orasregistry.Reference, title stri
 	return ociRef, title, nil
 }
 
-func expectedBlob(msg *apt.Message) (ocispec.Descriptor, bool) {
-	size, err := strconv.ParseInt(msg.Fields.Get(FieldExpectedFileSize), 10, 64)
-	if err != nil || size < 0 {
-		return ocispec.Descriptor{}, false
+// expectedFields are the fields of the hashes apt expects, by algorithm.
+var expectedFields = map[digest.Algorithm]string{
+	digest.SHA256: FieldExpectedSHA256,
+	digest.SHA512: FieldExpectedSHA512,
+}
+
+// expectedDigest is apt's hash in alg, the registry's algorithm.
+func expectedDigest(msg *apt.Message, alg digest.Algorithm) (digest.Digest, bool) {
+	field, ok := expectedFields[alg]
+	if !ok {
+		return "", false
 	}
-	for _, dgst := range []digest.Digest{
-		digest.NewDigestFromEncoded(digest.SHA256, msg.Fields.Get(FieldExpectedSHA256)),
-		digest.NewDigestFromEncoded(digest.SHA512, msg.Fields.Get(FieldExpectedSHA512)),
-	} {
-		if dgst.Validate() == nil {
-			return ocispec.Descriptor{
-				MediaType: MediaTypeApplicationOctetStream,
-				Digest:    dgst,
-				Size:      size,
-			}, true
-		}
-	}
-	return ocispec.Descriptor{}, false
+	expected := digest.NewDigestFromEncoded(alg, msg.Fields.Get(field))
+	return expected, expected.Validate() == nil
 }
 
 // maximumSize is the size apt allows for the file, or 0 for none, as apt's
