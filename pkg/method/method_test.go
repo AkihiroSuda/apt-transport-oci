@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -79,7 +80,7 @@ func (f *fakeRegistry) manifestGETs() int {
 
 func (f *fakeRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	f.requests = append(f.requests, strings.TrimSpace(r.Method+" "+r.URL.Path+" "+r.Header.Get("Range")))
 	f.mu.Unlock()
 	ref, ok := strings.CutPrefix(r.URL.Path, "/v2/repo/manifests/")
 	if !ok {
@@ -97,10 +98,8 @@ func (f *fakeRegistry) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", desc.MediaType)
 	w.Header().Set("Docker-Content-Digest", desc.Digest.String())
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-	if r.Method != http.MethodHead {
-		w.Write(b)
-	}
+	// serves Range requests, as registries do
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
 }
 
 // TestFetchByHashFirst fetches by hash, else maps the files once, by title.
@@ -169,5 +168,65 @@ func TestFetchByHashFirst(t *testing.T) {
 	}
 	if got := acquire("pool/main/m/missing_1_amd64.deb", []byte("missing")); !strings.Contains(got, "FailReason: HttpError404") {
 		t.Fatalf("missing: expected HttpError404, got:\n%s", got)
+	}
+}
+
+// TestResume continues a partial file with a Range, as apt's http method, and
+// starts over if it was of other content.
+func TestResume(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	f := &fakeRegistry{Store: memory.New()}
+	deb := bytes.Repeat([]byte("0123456789"), 1000)
+	config := f.push(t, ocispec.MediaTypeEmptyJSON, []byte("{}"))
+	layer := f.push(t, MediaTypeApplicationXBinary, deb)
+	layer.Annotations = map[string]string{ocispec.AnnotationTitle: "pool/x.deb"}
+	b, _ := json.Marshal(ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Config: config, Layers: []ocispec.Descriptor{layer}})
+	if err := f.Tag(context.Background(), f.push(t, ocispec.MediaTypeImageManifest, b), "sid"); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+
+	var out bytes.Buffer
+	m := New(&out, strings.NewReader(""))
+	if err := m.configure(&apt.Message{StatusCode: apt.CodeConfiguration}); err != nil {
+		t.Fatal(err)
+	}
+	repoURI := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/repo:sid/"
+	blob := "GET /v2/repo/blobs/" + digest.FromBytes(deb).String()
+
+	for name, tc := range map[string]struct {
+		partial []byte
+		ranged  string // the Range of the last GET
+	}{
+		"resumed":       {deb[:4000], "bytes=4000-9999"},
+		"other content": {bytes.Repeat([]byte("x"), 4000), "bytes=0-9999"},
+	} {
+		filename := filepath.Join(t.TempDir(), "x.deb")
+		if err := os.WriteFile(filename, tc.partial, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		f.mu.Lock()
+		f.requests = nil
+		f.mu.Unlock()
+		fields := make(textproto.MIMEHeader)
+		fields.Set(FieldURI, repoURI+"pool/x.deb")
+		fields.Set(FieldTargetRepoURI, repoURI)
+		fields.Set(FieldFilename, filename)
+		fields.Set(FieldExpectedSHA256, digest.FromBytes(deb).Encoded())
+		fields.Set(FieldExpectedFileSize, strconv.Itoa(len(deb)))
+		m.handleURIAcquire(context.Background(), &apt.Message{StatusCode: apt.CodeURIAcquire, Fields: fields})
+
+		got, err := os.ReadFile(filename)
+		if err != nil || !bytes.Equal(got, deb) || !strings.Contains(out.String(), "201 URI Done") {
+			t.Errorf("%s: expected URI Done and the whole deb, got %d bytes, %v and:\n%s", name, len(got), err, out.String())
+		}
+		f.mu.Lock()
+		last := f.requests[len(f.requests)-1]
+		f.mu.Unlock()
+		if last != blob+" "+tc.ranged || !strings.Contains(out.String(), "Resume-Point: 4000") {
+			t.Errorf("%s: expected Resume-Point: 4000 and a last GET with Range %s, got %q and:\n%s", name, tc.ranged, last, out.String())
+		}
 	}
 }

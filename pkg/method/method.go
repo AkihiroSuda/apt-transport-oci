@@ -32,6 +32,7 @@ const (
 	FieldExpectedSHA512   = "Expected-SHA512"
 	FieldExpectedFileSize = "Expected-Checksum-FileSize"
 	FieldMaximumSize      = "Maximum-Size"
+	FieldResumePoint      = "Resume-Point"
 )
 
 // defaultTimeout is apt's default for Acquire::<method>::Timeout.

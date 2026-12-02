@@ -36,10 +36,35 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 		return fmt.Errorf("%q: %w (%d > %d)", title, errdef.ErrSizeExceedsLimit, blob.Size, limit)
 	}
 
-	sizeField := apt.Field{Key: FieldSize, Value: strconv.FormatInt(blob.Size, 10)}
-	m.w.WriteMessage(apt.CodeURIStart, apt.Field{Key: FieldURI, Value: uri}, sizeField)
 	filename := msg.Fields.Get(FieldFilename)
-	sha256, sha512, err := download(body, blob, filename)
+	file, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0o666)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	// apt keeps a partial file to resume
+	have := info.Size()
+	if have >= blob.Size {
+		have = 0
+	}
+	sizeField := apt.Field{Key: FieldSize, Value: strconv.FormatInt(blob.Size, 10)}
+	startFields := []apt.Field{{Key: FieldURI, Value: uri}, sizeField}
+	if have > 0 {
+		startFields = append(startFields, apt.Field{Key: FieldResumePoint, Value: strconv.FormatInt(have, 10)})
+	}
+	m.w.WriteMessage(apt.CodeURIStart, startFields...)
+	sha256, sha512, err := download(file, have, body, blob)
+	if have > 0 && (errors.Is(err, errNoRange) || errors.Is(err, content.ErrMismatchedDigest)) {
+		// no ranges, or a partial file of other content
+		sha256, sha512, err = download(file, 0, body, blob)
+	}
+	if err == nil {
+		err = file.Close()
+	}
 	if err != nil {
 		return fmt.Errorf("blob of %q: %w", title, err)
 	}
@@ -79,23 +104,32 @@ func (m *Method) fetch(ctx context.Context, repo *registry.Repo, msg *apt.Messag
 	return blob, body, err
 }
 
-// download writes body to filename, verified against blob, and returns its
-// SHA-256 and SHA-512.
-func download(body io.Reader, blob ocispec.Descriptor, filename string) (sha256, sha512 digest.Digest, err error) {
-	file, err := os.Create(filename)
-	if err != nil {
+// errNoRange is a registry that doesn't serve ranges.
+var errNoRange = errors.New("registry does not serve ranges")
+
+// download writes blob to file after have bytes and returns its hashes.
+func download(file *os.File, have int64, body io.Reader, blob ocispec.Descriptor) (sha256, sha512 digest.Digest, err error) {
+	// oras-go seeks with a Range
+	if seeker, ok := body.(io.Seeker); ok {
+		if _, err := seeker.Seek(have, io.SeekStart); err != nil {
+			return "", "", fmt.Errorf("%w: %w", errNoRange, err)
+		}
+	} else if have > 0 {
+		return "", "", errNoRange
+	}
+	if err := file.Truncate(have); err != nil {
 		return "", "", err
 	}
-	defer file.Close()
+	if _, err := file.Seek(have, io.SeekStart); err != nil {
+		return "", "", err
+	}
 	sha256Hash, sha512Hash := digest.SHA256.Digester(), digest.SHA512.Digester()
-	verified := content.NewVerifyReader(body, blob)
-	if _, err := io.Copy(io.MultiWriter(file, sha256Hash.Hash(), sha512Hash.Hash()), verified); err != nil {
+	// the bytes on disk, then the rest
+	verified := content.NewVerifyReader(io.MultiReader(io.NewSectionReader(file, 0, have), io.TeeReader(body, file)), blob)
+	if _, err := io.Copy(io.MultiWriter(sha256Hash.Hash(), sha512Hash.Hash()), verified); err != nil {
 		return "", "", err
 	}
 	if err := verified.Verify(); err != nil {
-		return "", "", err
-	}
-	if err := file.Close(); err != nil {
 		return "", "", err
 	}
 	return sha256Hash.Digest(), sha512Hash.Digest(), nil
