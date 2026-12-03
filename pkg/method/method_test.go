@@ -236,3 +236,63 @@ func TestResume(t *testing.T) {
 		}
 	}
 }
+
+// TestIMS answers apt's Last-Modified from the layer's created annotation, as
+// apt's http method answers If-Modified-Since.
+func TestIMS(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	f := &fakeRegistry{Store: memory.New()}
+	config := f.push(t, ocispec.MediaTypeEmptyJSON, []byte("{}"))
+	layer := f.push(t, MediaTypeApplicationXBinary, []byte("in-release"))
+	layer.Annotations = map[string]string{ocispec.AnnotationTitle: "dists/sid/InRelease", ocispec.AnnotationCreated: "2026-12-01T10:00:00.5Z"}
+	b, _ := json.Marshal(ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Config: config, Layers: []ocispec.Descriptor{layer}})
+	if err := f.Tag(context.Background(), f.push(t, ocispec.MediaTypeImageManifest, b), "sid"); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+
+	var out bytes.Buffer
+	m := New(&out, strings.NewReader(""))
+	if err := m.configure(&apt.Message{StatusCode: apt.CodeConfiguration}); err != nil {
+		t.Fatal(err)
+	}
+	repoURI := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/repo:sid/"
+	filename := filepath.Join(t.TempDir(), "InRelease")
+	acquire := func(lastModified string) string {
+		t.Helper()
+		out.Reset()
+		fields := make(textproto.MIMEHeader)
+		fields.Set(FieldURI, repoURI+"dists/sid/InRelease")
+		fields.Set(FieldTargetRepoURI, repoURI)
+		fields.Set(FieldFilename, filename)
+		if lastModified != "" {
+			fields.Set(FieldLastModified, lastModified)
+		}
+		m.handleURIAcquire(context.Background(), &apt.Message{StatusCode: apt.CodeURIAcquire, Fields: fields})
+		return out.String()
+	}
+
+	if got := acquire(""); !strings.Contains(got, "Last-Modified: Tue, 01 Dec 2026 10:00:00 GMT") {
+		t.Fatalf("first: expected the created time, to the second, got:\n%s", got)
+	}
+	info, err := os.Stat(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// apt sends the mtime of its copy back
+	since := info.ModTime().UTC().Format(http.TimeFormat)
+	f.mu.Lock()
+	f.requests = nil
+	f.mu.Unlock()
+	got := acquire(since)
+	f.mu.Lock()
+	fetched := strings.Contains(strings.Join(f.requests, "\n"), "/blobs/")
+	f.mu.Unlock()
+	if !strings.Contains(got, "IMS-Hit: true") || fetched {
+		t.Fatalf("not modified: expected IMS-Hit and no blob GET, got fetched=%v and:\n%s", fetched, got)
+	}
+	if got := acquire("Tue, 01 Dec 2026 09:00:00 GMT"); !strings.Contains(got, "201 URI Done") || strings.Contains(got, "IMS-Hit") {
+		t.Fatalf("modified: expected URI Done without IMS-Hit, got:\n%s", got)
+	}
+}

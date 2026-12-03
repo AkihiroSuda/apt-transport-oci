@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/AkihiroSuda/apt-transport-oci/pkg/apt"
 	"github.com/AkihiroSuda/apt-transport-oci/pkg/registry"
@@ -27,7 +30,23 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 	if err != nil {
 		return err
 	}
+	filename := msg.Fields.Get(FieldFilename)
 	blob, body, err := m.fetch(ctx, repo, msg, title)
+	modified, hasModified := created(blob)
+	lastModifiedField := apt.Field{Key: FieldLastModified, Value: modified.UTC().Format(http.TimeFormat)}
+	if errors.Is(err, errNotModified) {
+		// as apt's http method on a 304
+		if err := os.Remove(filename); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		m.w.WriteMessage(apt.CodeURIDone,
+			apt.Field{Key: FieldURI, Value: uri},
+			apt.Field{Key: FieldFilename, Value: filename},
+			lastModifiedField,
+			apt.Field{Key: FieldIMSHit, Value: "true"},
+		)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("%q in %q: %w", title, ref, err)
 	}
@@ -36,7 +55,6 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 		return fmt.Errorf("%q: %w (%d > %d)", title, errdef.ErrSizeExceedsLimit, blob.Size, limit)
 	}
 
-	filename := msg.Fields.Get(FieldFilename)
 	file, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0o666)
 	if err != nil {
 		return err
@@ -53,6 +71,11 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 	}
 	sizeField := apt.Field{Key: FieldSize, Value: strconv.FormatInt(blob.Size, 10)}
 	startFields := []apt.Field{{Key: FieldURI, Value: uri}, sizeField}
+	doneFields := []apt.Field{{Key: FieldURI, Value: uri}, {Key: FieldFilename, Value: filename}, sizeField}
+	if hasModified {
+		startFields = append(startFields, lastModifiedField)
+		doneFields = append(doneFields, lastModifiedField)
+	}
 	if have > 0 {
 		startFields = append(startFields, apt.Field{Key: FieldResumePoint, Value: strconv.FormatInt(have, 10)})
 	}
@@ -65,16 +88,17 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 	if err == nil {
 		err = file.Close()
 	}
+	if err == nil && hasModified {
+		// apt sends it back as Last-Modified
+		err = os.Chtimes(filename, modified, modified)
+	}
 	if err != nil {
 		return fmt.Errorf("blob of %q: %w", title, err)
 	}
-	m.w.WriteMessage(apt.CodeURIDone,
-		apt.Field{Key: FieldURI, Value: uri},
-		apt.Field{Key: FieldFilename, Value: filename},
-		sizeField,
+	m.w.WriteMessage(apt.CodeURIDone, append(doneFields,
 		apt.Field{Key: FieldSHA256Hash, Value: sha256.Encoded()},
 		apt.Field{Key: FieldSHA512Hash, Value: sha512.Encoded()},
-	)
+	)...)
 	return nil
 }
 
@@ -100,8 +124,23 @@ func (m *Method) fetch(ctx context.Context, repo *registry.Repo, msg *apt.Messag
 		m.w.WriteMessage(apt.CodeWarning, apt.Field{Key: FieldMessage,
 			Value: fmt.Sprintf("expected media type of %q to be %q, got %q", title, MediaTypeApplicationXBinary, blob.MediaType)})
 	}
+	if since, err := http.ParseTime(msg.Fields.Get(FieldLastModified)); err == nil {
+		if modified, ok := created(blob); ok && modified.Equal(since) {
+			return blob, nil, errNotModified
+		}
+	}
 	body, err := repo.Fetch(ctx, blob)
 	return blob, body, err
+}
+
+// errNotModified is a file apt has, as its Last-Modified is the layer's created.
+var errNotModified = errors.New("not modified")
+
+// created is the layer's org.opencontainers.image.created, to the second, as
+// Last-Modified.
+func created(layer ocispec.Descriptor) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, layer.Annotations[ocispec.AnnotationCreated])
+	return t.Truncate(time.Second), err == nil
 }
 
 // errNoRange is a registry that doesn't serve ranges.

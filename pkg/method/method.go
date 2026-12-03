@@ -33,6 +33,8 @@ const (
 	FieldExpectedFileSize = "Expected-Checksum-FileSize"
 	FieldMaximumSize      = "Maximum-Size"
 	FieldResumePoint      = "Resume-Point"
+	FieldLastModified     = "Last-Modified"
+	FieldIMSHit           = "IMS-Hit"
 )
 
 // defaultTimeout is apt's default for Acquire::<method>::Timeout.
