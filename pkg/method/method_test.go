@@ -109,8 +109,9 @@ func TestFetchByHashFirst(t *testing.T) {
 	files := map[string][]byte{"dists/sid/InRelease": []byte("in-release"), "pool/main/h/hello_1_amd64.deb": []byte("deb")}
 	var manifests []ocispec.Descriptor
 	config := f.push(t, ocispec.MediaTypeEmptyJSON, []byte("{}"))
-	for title, data := range files {
-		layer := f.push(t, MediaTypeApplicationXBinary, data)
+	// InRelease first, as the dists/ files are
+	for _, title := range []string{"dists/sid/InRelease", "pool/main/h/hello_1_amd64.deb"} {
+		layer := f.push(t, MediaTypeApplicationXBinary, files[title])
 		layer.Annotations = map[string]string{ocispec.AnnotationTitle: title}
 		b, _ := json.Marshal(ocispec.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Config: config, Layers: []ocispec.Descriptor{layer}})
 		manifests = append(manifests, f.push(t, ocispec.MediaTypeImageManifest, b))
@@ -157,6 +158,11 @@ func TestFetchByHashFirst(t *testing.T) {
 
 	if got := acquire("dists/sid/InRelease", nil); !strings.Contains(got, "201 URI Done") {
 		t.Fatalf("by title: expected URI Done, got:\n%s", got)
+	}
+	first := f.manifestGETs()
+	// not in the first manifest, so the rest is walked
+	if got := acquire("pool/main/h/hello_1_amd64.deb", nil); !strings.Contains(got, "201 URI Done") || f.manifestGETs() == first {
+		t.Fatalf("by title, walked: expected URI Done and more manifest GETs than %d, got %d and:\n%s", first, f.manifestGETs(), got)
 	}
 	built := f.manifestGETs()
 	if got := acquire("pool/main/h/hello_1_amd64.deb", nil); !strings.Contains(got, "201 URI Done") || f.manifestGETs() != built {

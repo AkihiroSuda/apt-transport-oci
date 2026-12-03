@@ -72,7 +72,7 @@ Hello, apt-transport-oci
 ## Specification
 The spec corresponds to the behavior of `oras push --image-spec=v1.0 IMAGE FILE1:application/octet-stream FILE2:application/octet-stream ...`.
 
-- An image index MAY have multiple manifests, but all the manifests SHOULD refer to the same set of layers (because `apt-get` itself supports multi-arch repo).
+- An image index MAY have multiple manifests. The first manifest **SHOULD** hold all the `dists/` files, because `apt-get` looks up files that have no hash, such as `InRelease`, in the first manifest before the others.
 - A layer MUST have `org.opencontainers.image.title` annotation that corresponds to the file name.
 - A layer SHOULD have one of the following media types:
   - `application/octet-stream`
