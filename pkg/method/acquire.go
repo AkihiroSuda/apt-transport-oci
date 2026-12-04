@@ -5,20 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
-	"strconv"
+	"time"
 
 	"github.com/AkihiroSuda/apt-transport-oci/pkg/apt"
 	"github.com/AkihiroSuda/apt-transport-oci/pkg/registry"
-	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/errdef"
 )
 
-// acquire downloads the file msg asks for to its Filename.
+// acquire downloads the file msg asks for to its Filename, resuming what apt kept.
 func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
-	uri := msg.Fields.Get(FieldURI)
+	uri, filename := msg.Fields.Get(FieldURI), msg.Fields.Get(FieldFilename)
 	ref, title, err := parseURIFields(msg)
 	if err != nil {
 		return err
@@ -27,29 +27,47 @@ func (m *Method) acquire(ctx context.Context, msg *apt.Message) error {
 	if err != nil {
 		return err
 	}
+	// hashed before any request, which would stall meanwhile
+	kept, err := keep(filename, msg)
+	if err != nil {
+		return err
+	}
 	blob, body, err := m.fetch(ctx, repo, msg, title)
+	if errors.Is(err, errNotModified) {
+		return m.notModified(uri, filename, blob)
+	}
 	if err != nil {
 		return fmt.Errorf("%q in %q: %w", title, ref, err)
 	}
-	defer body.Close()
 	if limit := maximumSize(msg); limit > 0 && blob.Size > limit {
+		body.Close()
 		return fmt.Errorf("%q: %w (%d > %d)", title, errdef.ErrSizeExceedsLimit, blob.Size, limit)
 	}
-
-	sizeField := apt.Field{Key: FieldSize, Value: strconv.FormatInt(blob.Size, 10)}
-	m.w.WriteMessage(apt.CodeURIStart, apt.Field{Key: FieldURI, Value: uri}, sizeField)
-	filename := msg.Fields.Get(FieldFilename)
-	sha256, sha512, err := download(body, blob, filename)
+	t, err := startTransfer(repo, blob, body, filename, kept)
+	if err != nil {
+		return err
+	}
+	defer t.close()
+	m.w.WriteMessage(apt.CodeURIStart, append([]apt.Field{{Key: FieldURI, Value: uri}}, t.fields()...)...)
+	sha256, sha512, err := t.run(ctx)
 	if err != nil {
 		return fmt.Errorf("blob of %q: %w", title, err)
 	}
-	m.w.WriteMessage(apt.CodeURIDone,
-		apt.Field{Key: FieldURI, Value: uri},
-		apt.Field{Key: FieldFilename, Value: filename},
-		sizeField,
+	fields := append([]apt.Field{{Key: FieldURI, Value: uri}, {Key: FieldFilename, Value: filename}}, t.fields()...)
+	m.w.WriteMessage(apt.CodeURIDone, append(fields,
 		apt.Field{Key: FieldSHA256Hash, Value: sha256.Encoded()},
 		apt.Field{Key: FieldSHA512Hash, Value: sha512.Encoded()},
-	)
+	)...)
+	return nil
+}
+
+// notModified answers as apt's http method on a 304: apt keeps its copy.
+func (m *Method) notModified(uri, filename string, blob ocispec.Descriptor) error {
+	if err := os.Remove(filename); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	fields := append([]apt.Field{{Key: FieldURI, Value: uri}, {Key: FieldFilename, Value: filename}}, lastModified(blob)...)
+	m.w.WriteMessage(apt.CodeURIDone, append(fields, apt.Field{Key: FieldIMSHit, Value: "true"})...)
 	return nil
 }
 
@@ -75,28 +93,29 @@ func (m *Method) fetch(ctx context.Context, repo *registry.Repo, msg *apt.Messag
 		m.w.WriteMessage(apt.CodeWarning, apt.Field{Key: FieldMessage,
 			Value: fmt.Sprintf("expected media type of %q to be %q, got %q", title, MediaTypeApplicationXBinary, blob.MediaType)})
 	}
+	if since, err := http.ParseTime(msg.Fields.Get(FieldLastModified)); err == nil {
+		if modified, ok := created(blob); ok && modified.Equal(since) {
+			return blob, nil, errNotModified
+		}
+	}
 	body, err := repo.Fetch(ctx, blob)
 	return blob, body, err
 }
 
-// download writes body to filename, verified against blob, and returns its
-// SHA-256 and SHA-512.
-func download(body io.Reader, blob ocispec.Descriptor, filename string) (sha256, sha512 digest.Digest, err error) {
-	file, err := os.Create(filename)
-	if err != nil {
-		return "", "", err
+// errNotModified is a file apt has, as its Last-Modified is the layer's created.
+var errNotModified = errors.New("not modified")
+
+// created is the layer's created annotation, uncut: Last-Modified is to the second,
+// so only a whole-second time can match it.
+func created(layer ocispec.Descriptor) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, layer.Annotations[ocispec.AnnotationCreated])
+	return t, err == nil
+}
+
+// lastModified is blob's Last-Modified, from its created, if it has one.
+func lastModified(blob ocispec.Descriptor) []apt.Field {
+	if modified, ok := created(blob); ok {
+		return []apt.Field{{Key: FieldLastModified, Value: modified.UTC().Format(http.TimeFormat)}}
 	}
-	defer file.Close()
-	sha256Hash, sha512Hash := digest.SHA256.Digester(), digest.SHA512.Digester()
-	verified := content.NewVerifyReader(body, blob)
-	if _, err := io.Copy(io.MultiWriter(file, sha256Hash.Hash(), sha512Hash.Hash()), verified); err != nil {
-		return "", "", err
-	}
-	if err := verified.Verify(); err != nil {
-		return "", "", err
-	}
-	if err := file.Close(); err != nil {
-		return "", "", err
-	}
-	return sha256Hash.Digest(), sha512Hash.Digest(), nil
+	return nil
 }
