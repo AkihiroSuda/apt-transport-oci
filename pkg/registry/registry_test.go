@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -34,9 +35,8 @@ func TestIsLoopback(t *testing.T) {
 	}
 }
 
-// TestOpenTimeout fails a registry that stops sending, before the headers of
-// Open's HEAD or in the body of a manifest Lookup maps, after the timeout given
-// to Open.
+// TestOpenTimeout fails a registry that stops sending, before the headers or in
+// the body of Open's GET, after the timeout given to Open.
 func TestOpenTimeout(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	manifest := []byte(`{"schemaVersion":2,"mediaType":"` + ocispec.MediaTypeImageManifest + `"}`)
@@ -78,20 +78,24 @@ func TestOpenTimeout(t *testing.T) {
 	}
 }
 
-// TestOpenResolve resolves the ref with a HEAD, and with a GET only when the
-// HEAD succeeds without Docker-Content-Digest, as oras-go computes its digest.
-func TestOpenResolve(t *testing.T) {
+// TestOpen fetches the ref's root with one GET, with or without
+// Docker-Content-Digest, which oras-go computes from the body.
+func TestOpen(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	manifest := []byte(`{"schemaVersion":2,"mediaType":"` + ocispec.MediaTypeImageManifest + `"}`)
+	layer := ocispec.Descriptor{MediaType: "application/octet-stream", Digest: digest.FromString("x"), Size: 1,
+		Annotations: map[string]string{ocispec.AnnotationTitle: "dists/sid/InRelease"}}
+	manifest, err := json.Marshal(ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Layers: []ocispec.Descriptor{layer}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, tc := range map[string]struct {
 		status       int
 		digestHeader bool
-		want         []string
 	}{
-		"digest header":    {http.StatusOK, true, []string{"HEAD"}},
-		"no digest header": {http.StatusOK, false, []string{"HEAD", "GET"}},
-		"not found":        {http.StatusNotFound, true, []string{"HEAD"}},
-		"server error":     {http.StatusInternalServerError, true, []string{"HEAD"}},
+		"digest header":    {http.StatusOK, true},
+		"no digest header": {http.StatusOK, false},
+		"not found":        {http.StatusNotFound, true},
+		"server error":     {http.StatusInternalServerError, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var methods []string
@@ -117,11 +121,14 @@ func TestOpenResolve(t *testing.T) {
 			if ok := tc.status == http.StatusOK; ok != (err == nil) {
 				t.Fatalf("expected success=%v, got %v", ok, err)
 			}
-			if err == nil && repo.root.Digest != digest.FromBytes(manifest) {
-				t.Errorf("expected root %s, got %s", digest.FromBytes(manifest), repo.root.Digest)
+			if err == nil {
+				// the manifest's layers are taken from the GET
+				if got, ok, err := repo.Lookup(context.Background(), "dists/sid/InRelease"); err != nil || !ok || got.Digest != layer.Digest {
+					t.Errorf("expected %s, got %v %v, %v", layer.Digest, got.Digest, ok, err)
+				}
 			}
-			if !slices.Equal(methods, tc.want) {
-				t.Errorf("expected requests %v, got %v", tc.want, methods)
+			if !slices.Equal(methods, []string{http.MethodGet}) {
+				t.Errorf("expected one GET, got %v", methods)
 			}
 		})
 	}

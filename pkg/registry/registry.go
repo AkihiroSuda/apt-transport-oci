@@ -3,21 +3,17 @@ package registry
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
-	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
 // Client opens repositories with the credentials of their registry.
@@ -47,7 +43,7 @@ func (c *Client) httpClient(timeout time.Duration) *http.Client {
 	return client.(*http.Client)
 }
 
-// Open resolves ref. A request fails after timeout without progress.
+// Open fetches ref's root in one GET. A request fails after timeout without progress.
 func (c *Client) Open(ctx context.Context, ref registry.Reference, timeout time.Duration) (*Repo, error) {
 	// ref's registry, not the dialed host, as docker looks credentials up
 	credential, err := c.credential(ctx, ref.Registry, timeout)
@@ -65,20 +61,12 @@ func (c *Client) Open(ctx context.Context, ref registry.Reference, timeout time.
 		// TODO: support insecure non-TLS registry
 		PlainHTTP: isLoopback(ref.Registry),
 	}
-	root, err := repository.Resolve(ctx, ref.ReferenceOrDefault())
-	var statusErr *errcode.ErrorResponse
-	var networkErr net.Error
-	if err != nil && !errors.Is(err, errdef.ErrNotFound) && !errors.As(err, &statusErr) && !errors.As(err, &networkErr) {
-		// the HEAD succeeded without Docker-Content-Digest, which a GET computes
-		var body io.ReadCloser
-		if root, body, err = repository.FetchReference(ctx, ref.ReferenceOrDefault()); err == nil {
-			body.Close()
-		}
-	}
+	repo, err := openRepo(ctx, repository, ref.ReferenceOrDefault())
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve ref=%q: %w", ref, err)
 	}
-	return &Repo{blobs: repository.Blobs(), target: repository, root: root}, nil
+	repo.blobs = repository.Blobs()
+	return repo, nil
 }
 
 // isLoopback reports whether hostport is local, like containerd's docker.MatchLocalhost.
