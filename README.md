@@ -74,7 +74,7 @@ The spec corresponds to the behavior of `oras push --image-spec=v1.0 IMAGE FILE1
 
 - An image index MAY have multiple manifests. The first manifest **SHOULD** hold all the `dists/` files, because `apt-get` looks up files that have no hash, such as `InRelease`, in the first manifest before the others.
 - A layer MUST have `org.opencontainers.image.title` annotation that corresponds to the file name.
-- A layer MAY have `org.opencontainers.image.created` annotation with the time its file last changed, in RFC 3339. With it, `apt-get update` doesn't download an unchanged `InRelease` again. `oras push` doesn't add it to layers, so set it with `--annotation-file`.
+- A layer MAY have `org.opencontainers.image.created` annotation with the time its file last changed, in RFC 3339 to the second. With it, `apt-get update` doesn't download an unchanged `InRelease` again. `oras push` doesn't add it to layers, so set it with `--annotation-file`.
 - A layer SHOULD have one of the following media types:
   - `application/octet-stream`
   - `application/x-binary`
