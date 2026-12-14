@@ -163,7 +163,8 @@ func TestMaximumSize(t *testing.T) {
 	}
 }
 
-// TestParseURIFieldsReference checks references are taken verbatim.
+// TestParseURIFieldsReference checks references are taken verbatim, from URI
+// too when apt's mirror method sends the mirror list as Target-Repo-URI.
 func TestParseURIFieldsReference(t *testing.T) {
 	for repo, want := range map[string]string{
 		"oci://ghcr.io/user/repo:tag/":                    "ghcr.io/user/repo:tag",
@@ -173,25 +174,32 @@ func TestParseURIFieldsReference(t *testing.T) {
 		"oci://ubuntu:noble/":                             "",
 		"oci://ghcr.io/user/repo@sha256:" + zeros64 + "/": "ghcr.io/user/repo@sha256:" + zeros64,
 	} {
-		fields := textproto.MIMEHeader{}
-		fields.Set(FieldURI, repo+"dists/noble/InRelease")
-		fields.Set(FieldTargetRepoURI, repo)
-		ref, title, err := parseURIFields(&apt.Message{Fields: fields})
-		if want == "" {
-			if err == nil {
-				t.Errorf("%s: expected an error, got %q", repo, ref)
+		for _, target := range []string{repo, "mirror+file:/etc/apt/mirrors/example.list/"} {
+			fields := textproto.MIMEHeader{}
+			fields.Set(FieldURI, repo+"dists/noble/InRelease")
+			fields.Set(FieldTargetRepoURI, target)
+			ref, title, err := parseURIFields(&apt.Message{Fields: fields})
+			if want == "" {
+				if err == nil {
+					t.Errorf("%s: expected an error, got %q", repo, ref)
+				}
+				continue
 			}
-			continue
+			if err != nil {
+				t.Fatalf("%s: %v", repo, err)
+			}
+			if got := ref.String(); got != want {
+				t.Errorf("%s: expected %q, got %q", repo, want, got)
+			}
+			if title != "dists/noble/InRelease" {
+				t.Errorf("%s: expected title %q, got %q", repo, "dists/noble/InRelease", title)
+			}
 		}
-		if err != nil {
-			t.Fatalf("%s: %v", repo, err)
-		}
-		if got := ref.String(); got != want {
-			t.Errorf("%s: expected %q, got %q", repo, want, got)
-		}
-		if title != "dists/noble/InRelease" {
-			t.Errorf("%s: expected title %q, got %q", repo, "dists/noble/InRelease", title)
-		}
+	}
+	fields := textproto.MIMEHeader{}
+	fields.Set(FieldTargetRepoURI, "mirror+file:/etc/apt/mirrors/example.list/")
+	if ref, _, err := parseURIFields(&apt.Message{Fields: fields}); err == nil {
+		t.Errorf("no URI: expected an error, got %q", ref)
 	}
 }
 

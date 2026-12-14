@@ -34,18 +34,17 @@ func parseURI(uri string) (repo, path string, _ error) {
 // parseURIFields returns the reference of msg and the title of its file.
 func parseURIFields(msg *apt.Message) (ociRef orasregistry.Reference, title string, err error) {
 	repoURI := msg.Fields.Get(FieldTargetRepoURI)
-	if repoURI == "" {
+	// apt's mirror method points URI at a mirror but keeps the list's
+	// Target-Repo-URI, so the repo then comes from URI
+	if !strings.HasPrefix(repoURI, scheme) {
 		uri := msg.Fields.Get(FieldURI)
 		if uri == "" {
-			return ociRef, "", fmt.Errorf("missing fields %q and %q", FieldTargetRepoURI, FieldURI)
+			return ociRef, "", fmt.Errorf("missing field %q", FieldURI)
 		}
 		repoURI, _, err = parseURI(uri)
 		if err != nil {
 			return ociRef, "", err
 		}
-	}
-	if !strings.HasPrefix(repoURI, scheme) {
-		return ociRef, "", fmt.Errorf("field %s lacks %q prefix: %q", FieldTargetRepoURI, scheme, repoURI)
 	}
 	refTmp := strings.TrimPrefix(repoURI, scheme)
 	refTmp = strings.TrimSuffix(refTmp, "/")
